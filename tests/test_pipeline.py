@@ -47,6 +47,7 @@ def test_qa_reports_gaps_instead_of_filling_them(tmp_path: Path) -> None:
 
 def test_trading_signals_and_pnl_are_timestamp_level(tmp_path: Path) -> None:
     cfg = config(tmp_path)
+    cfg["trading"]["curve_price"] = 100
     result = create_trading_view(
         {
             "preds": [120, 80, 100],

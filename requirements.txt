@@ -3,6 +3,7 @@ numpy
 xgboost
 scikit-learn
 plotly
+streamlit>=1.57,<2
 pyyaml
 python-dotenv
 groq

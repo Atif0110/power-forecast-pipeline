@@ -33,8 +33,8 @@ def prepare_features(df: pd.DataFrame) -> pd.DataFrame:
 
     features = pd.DataFrame(index=df.index)
     hour = df.index.hour.to_numpy()
-    weekday = df.index.dayofweek.to_numpy()
-    day_of_year = df.index.dayofyear.to_numpy()
+    weekday = df.index.day_of_week.to_numpy()
+    day_of_year = df.index.day_of_year.to_numpy()
     features["hour_sin"] = np.sin(2 * np.pi * hour / 24)
     features["hour_cos"] = np.cos(2 * np.pi * hour / 24)
     features["weekday_sin"] = np.sin(2 * np.pi * weekday / 7)

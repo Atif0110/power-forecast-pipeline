@@ -36,6 +36,16 @@ To use ENTSO-E, change the source to `entsoe` and set `ENTSOE_API_KEY`. A retrie
 
 Outputs are written under `outputs/`: raw prices, QA JSON, a serialized model, timestamped forecast/PnL CSV, and an HTML chart. Paths are resolved relative to the repository, so the script can be launched from another working directory.
 
+## Dashboard
+
+Run the interactive local dashboard with:
+
+```powershell
+streamlit run streamlit_app.py
+```
+
+The dashboard defaults to the reproducible synthetic sample. It shows timestamp checks, rolling holdout MAE beside the lag-24 baseline, an empirical calibration band, and the illustrative threshold simulation. Select ENTSO-E and submit the form to retrieve market data; this requires `ENTSOE_API_KEY`. The UI reports holdout results and does not present them as future live prices. Its threshold output excludes fees, slippage, position constraints, and execution effects.
+
 ## Validation
 
 ```powershell

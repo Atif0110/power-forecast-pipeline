@@ -27,8 +27,8 @@ def _synthetic_prices(start: pd.Timestamp, end: pd.Timestamp) -> pd.Series:
 
     rng = np.random.default_rng(42)
     hour = index.hour.to_numpy()
-    day = index.dayofyear.to_numpy()
-    weekday = index.dayofweek.to_numpy()
+    day = index.day_of_year.to_numpy()
+    weekday = index.day_of_week.to_numpy()
     values = (
         72
         + 18 * np.sin(2 * np.pi * hour / 24)
