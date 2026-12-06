@@ -1,187 +1,133 @@
-"""Prompt curve translation with trading logic + PnL simulation"""
+from __future__ import annotations
 
+import logging
+from pathlib import Path
+
+import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
-import numpy as np
-import logging
-import os
 
 logger = logging.getLogger(__name__)
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
-def create_trading_view(results, config):
-    """Convert forecast to trading decision with risk logic"""
+def _resolve_path(value: str) -> Path:
+    path = Path(value)
+    return path if path.is_absolute() else PROJECT_ROOT / path
 
-    # ---------------- SAFETY CHECK ---------------- #
-    required_keys = ["preds", "actual", "ci_lower", "ci_upper"]
-    for key in required_keys:
-        if key not in results:
-            raise ValueError(f"Missing key in results: {key}")
 
-    preds = np.array(results["preds"])
-    actual = np.array(results["actual"])
-    ci_lower = np.array(results["ci_lower"])
-    ci_upper = np.array(results["ci_upper"])
+def create_trading_view(results: dict, config: dict) -> dict:
+    """Apply a timestamp-level threshold rule and save an illustrative backtest."""
+    required = ("preds", "actual", "ci_lower", "ci_upper", "index")
+    missing = [key for key in required if key not in results]
+    if missing:
+        raise ValueError(f"Missing forecast result fields: {', '.join(missing)}.")
 
-    if not (len(preds) == len(actual) == len(ci_lower) == len(ci_upper)):
-        raise ValueError("Prediction arrays must have same length")
-
-    # ---------------- CONFIG SAFE ---------------- #
-    curve_price = config.get("trading", {}).get("curve_price", 0)
-
-    # ---------------- CORE METRICS ---------------- #
-    fc_avg = preds.mean()
-    spread = fc_avg - curve_price
-    uncertainty = (ci_upper - ci_lower).mean() / 2
-
-    # ---------------- SIGNAL LOGIC ---------------- #
-    if abs(spread) < uncertainty:
-        signal = "NO TRADE"
-        direction = 0
-        color = "gray"
-
-    elif spread > 0:
-        signal = "LONG PROMPT"
-        direction = 1
-        color = "green"
-
-    else:
-        signal = "SHORT PROMPT"
-        direction = -1
-        color = "red"
-
-    # ---------------- PnL SIMULATION ---------------- #
-    pnl_series = direction * (actual - curve_price)
-    cumulative_pnl = pd.Series(pnl_series).cumsum()
-
-    # ---------------- INVALIDATION ---------------- #
-    invalidation = (
-        "Invalidate if spread flips OR volatility > expected"
+    forecasts, actual, lower, upper = (
+        np.asarray(results[key], dtype="float64")
+        for key in ("preds", "actual", "ci_lower", "ci_upper")
     )
+    timestamps = pd.DatetimeIndex(results["index"])
+    lengths = {len(forecasts), len(actual), len(lower), len(upper), len(timestamps)}
+    if len(lengths) != 1 or not len(forecasts):
+        raise ValueError("Forecast, actual, interval, and timestamp arrays must have the same non-zero length.")
+    if not all(np.isfinite(array).all() for array in (forecasts, actual, lower, upper)):
+        raise ValueError("Forecast and actual values must be finite.")
+    if np.any(lower > upper):
+        raise ValueError("Each lower prediction bound must be no greater than its upper bound.")
 
-    # ---------------- TIME INDEX ---------------- #
-    if "index" in results:
-        time_index = results["index"]
-    else:
-        time_index = pd.date_range(
-            end=pd.Timestamp.today(),
-            periods=len(preds),
-            freq="h"
-        )
-
-    # ---------------- PLOT ---------------- #
-    fig = make_subplots(
-        rows=3, cols=1,
-        subplot_titles=(
-            "Forecast vs Actual (with CI)",
-            "Trading Signal",
-            "PnL Simulation"
-        ),
-        vertical_spacing=0.08
+    curve_price = config.get("trading", {}).get("curve_price")
+    if not isinstance(curve_price, (int, float)) or not np.isfinite(curve_price):
+        raise ValueError("trading.curve_price must be a finite numeric reference price.")
+    threshold = (upper - lower) / 2
+    spread = forecasts - float(curve_price)
+    direction = np.where(spread > threshold, 1, np.where(spread < -threshold, -1, 0))
+    signal = np.select(
+        [direction > 0, direction < 0],
+        ["LONG", "SHORT"],
+        default="NO TRADE",
     )
+    period_pnl = direction * (actual - float(curve_price))
+    cumulative_pnl = np.cumsum(period_pnl)
 
-    # --- Forecast ---
-    fig.add_trace(
-        go.Scatter(x=time_index, y=actual, name="Actual"),
-        row=1, col=1
-    )
-
-    fig.add_trace(
-        go.Scatter(x=time_index, y=preds, name="Forecast"),
-        row=1, col=1
-    )
-
-    fig.add_trace(
-        go.Scatter(x=time_index, y=ci_upper, name="CI Upper", line=dict(dash="dash")),
-        row=1, col=1
-    )
-
-    fig.add_trace(
-        go.Scatter(
-            x=time_index,
-            y=ci_lower,
-            fill="tonexty",
-            name="CI Lower"
-        ),
-        row=1, col=1
-    )
-
-    # --- Signal Box ---
-    signal_text = (
-        f"Forecast Avg: {fc_avg:.1f}€ | Curve: {curve_price}€ | Spread: {spread:+.1f}€<br>"
-        f"Uncertainty: ±{uncertainty:.1f}€<br>"
-        f"<b>{signal}</b><br>"
-        f"Invalidation: {invalidation}"
-    )
-
-    fig.add_annotation(
-        x=0.01,
-        y=0.9,
-        text=signal_text,
-        showarrow=False,
-        row=2,
-        col=1
-    )
-
-    # --- PnL ---
-    fig.add_trace(
-        go.Scatter(x=time_index, y=cumulative_pnl, name="Cumulative PnL"),
-        row=3, col=1
-    )
-
-    fig.update_layout(
-        height=900,
-        title="DE Power Fair Value to Trading View"
-    )
-
-    # ---------------- SAVE ---------------- #
-    charts_path = config.get("paths", {}).get("charts", "outputs/charts/")
-    predictions_path = config.get("paths", {}).get("predictions", "outputs/submission.csv")
-
-    os.makedirs(charts_path, exist_ok=True)
-    fig.write_html(os.path.join(charts_path, "trading_view.html"))
-
-    # ---------------- SUBMISSION ---------------- #
-    submission = pd.DataFrame({
-        "id": range(len(preds)),
-        "y_pred": np.round(preds, 2),
-        "ci_lower": np.round(ci_lower, 2),
-        "ci_upper": np.round(ci_upper, 2),
+    rows = pd.DataFrame({
+        "timestamp": timestamps,
+        "actual": actual,
+        "forecast": forecasts,
+        "lower_bound": lower,
+        "upper_bound": upper,
+        "spread": spread,
+        "signal": signal,
+        "period_pnl": period_pnl,
+        "cumulative_pnl": cumulative_pnl,
     })
 
-    submission.to_csv(predictions_path, index=False)
-
-    logger.info(
-        f" Signal: {signal} | Spread: {spread:+.2f}€ | "
-        f"PnL: {cumulative_pnl.iloc[-1]:+.2f}"
+    chart_dir = _resolve_path(config.get("paths", {}).get("charts", "outputs/charts"))
+    predictions_path = _resolve_path(
+        config.get("paths", {}).get("predictions", "outputs/submission.csv")
     )
+    chart_dir.mkdir(parents=True, exist_ok=True)
+    predictions_path.parent.mkdir(parents=True, exist_ok=True)
+    rows.to_csv(predictions_path, index=False)
 
-    return {
-        "signal": signal,
-        "spread": round(spread, 2),
-        "uncertainty": round(uncertainty, 2),
-        "pnl": round(cumulative_pnl.iloc[-1], 2),
-        "invalidation": invalidation,
+    figure = make_subplots(
+        rows=2,
+        cols=1,
+        shared_xaxes=True,
+        subplot_titles=("Rolling one-hour forecast", "Illustrative cumulative PnL"),
+        vertical_spacing=0.12,
+    )
+    figure.add_trace(go.Scatter(x=timestamps, y=actual, name="Observed price"), row=1, col=1)
+    figure.add_trace(go.Scatter(x=timestamps, y=forecasts, name="Forecast"), row=1, col=1)
+    figure.add_trace(
+        go.Scatter(x=timestamps, y=upper, name="Upper empirical bound", line={"dash": "dot"}),
+        row=1,
+        col=1,
+    )
+    figure.add_trace(
+        go.Scatter(
+            x=timestamps,
+            y=lower,
+            name="Lower empirical bound",
+            fill="tonexty",
+            line={"dash": "dot"},
+        ),
+        row=1,
+        col=1,
+    )
+    figure.add_trace(
+        go.Scatter(x=timestamps, y=cumulative_pnl, name="Cumulative PnL"), row=2, col=1
+    )
+    long_count = int((direction > 0).sum())
+    short_count = int((direction < 0).sum())
+    no_trade_count = int((direction == 0).sum())
+    summary_signal = "MIXED" if long_count and short_count else (
+        "LONG" if long_count else "SHORT" if short_count else "NO TRADE"
+    )
+    figure.update_layout(
+        height=760,
+        title=(
+            f"Threshold simulation — {summary_signal} | "
+            f"Long {long_count}, short {short_count}, no trade {no_trade_count}"
+        ),
+        hovermode="x unified",
+    )
+    figure.write_html(chart_dir / "trading_view.html", include_plotlyjs=True)
+
+    result = {
+        "signal": summary_signal,
+        "long_periods": long_count,
+        "short_periods": short_count,
+        "no_trade_periods": no_trade_count,
+        "average_spread": round(float(np.mean(spread)), 2),
+        "average_threshold": round(float(np.mean(threshold)), 2),
+        "pnl": round(float(cumulative_pnl[-1]), 2),
+        "reference_price": float(curve_price),
+        "assumptions": "One unit per hourly signal; no fees, slippage, or position constraints.",
     }
-
-
-# ---------------- TEST ---------------- #
-if __name__ == "__main__":
-    results = {
-        "preds": np.random.normal(85, 10, 168),
-        "actual": np.random.normal(85, 10, 168),
-        "ci_lower": np.random.normal(75, 5, 168),
-        "ci_upper": np.random.normal(95, 5, 168),
-    }
-
-    config = {
-        "trading": {"curve_price": 90},
-        "paths": {
-            "charts": "outputs/charts/",
-            "predictions": "outputs/submission.csv",
-        },
-    }
-
-    output = create_trading_view(results, config)
-    print(output)
+    logger.info(
+        "Signal mix %s/%s/%s; simulated PnL %.2f per unit",
+        long_count, short_count, no_trade_count, result["pnl"],
+    )
+    return result

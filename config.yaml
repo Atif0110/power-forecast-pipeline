@@ -1,4 +1,5 @@
 data:
+  source: synthetic # Set to entsoe explicitly and provide ENTSOE_API_KEY for market data.
   market: DE_LU
   start: "2025-01-01"
   end: "2025-03-01"

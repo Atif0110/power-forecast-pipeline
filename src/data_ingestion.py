@@ -1,139 +1,101 @@
-"""Handles DE power data fetching with smart fallback (production-grade)"""
+from __future__ import annotations
 
-import pandas as pd
-import numpy as np
-from entsoe import EntsoePandasClient
-from dotenv import load_dotenv
-import os
 import logging
+import os
+from pathlib import Path
 
-load_dotenv()
-
+import numpy as np
+import pandas as pd
+from dotenv import load_dotenv
 logger = logging.getLogger(__name__)
+MARKET_TIMEZONE = "Europe/Berlin"
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+load_dotenv(PROJECT_ROOT / ".env")
 
 
-def fetch_de_power_data(config):
-    """Fetch real ENTSO-E data or generate realistic synthetic fallback"""
+def _market_timestamp(value: str | pd.Timestamp) -> pd.Timestamp:
+    timestamp = pd.Timestamp(value)
+    if timestamp.tzinfo is None:
+        return timestamp.tz_localize(MARKET_TIMEZONE, ambiguous="raise", nonexistent="raise")
+    return timestamp.tz_convert(MARKET_TIMEZONE)
+
+
+def _synthetic_prices(start: pd.Timestamp, end: pd.Timestamp) -> pd.Series:
+    index = pd.date_range(start=start, end=end, freq="h", inclusive="left")
+    if len(index) < 2:
+        raise ValueError("The configured date range must contain at least two hours.")
+
+    rng = np.random.default_rng(42)
+    hour = index.hour.to_numpy()
+    day = index.dayofyear.to_numpy()
+    weekday = index.dayofweek.to_numpy()
+    values = (
+        72
+        + 18 * np.sin(2 * np.pi * hour / 24)
+        + 9 * np.sin(2 * np.pi * day / 365.25)
+        + 6 * np.cos(2 * np.pi * weekday / 7)
+        + rng.normal(0, 7, len(index))
+    )
+    return pd.Series(values, index=index, name="price", dtype="float64")
+
+
+def _output_path(value: str) -> Path:
+    path = Path(value)
+    return path if path.is_absolute() else PROJECT_ROOT / path
+
+
+def fetch_de_power_data(config: dict) -> pd.DataFrame:
+    """Load day-ahead prices or explicitly use the reproducible synthetic series."""
+    data_config = config.get("data", {})
+    source = str(data_config.get("source", "auto")).lower()
+    if source not in {"auto", "entsoe", "synthetic"}:
+        raise ValueError("data.source must be 'auto', 'entsoe', or 'synthetic'.")
+
+    start = _market_timestamp(data_config.get("start", "2025-01-01"))
+    end = _market_timestamp(data_config.get("end", "2025-03-01"))
+    if end <= start:
+        raise ValueError("data.end must be later than data.start.")
 
     api_key = os.getenv("ENTSOE_API_KEY")
+    use_entsoe = source == "entsoe" or (source == "auto" and bool(api_key))
+    if use_entsoe and not api_key:
+        raise ValueError("ENTSOE_API_KEY is required when data.source is 'entsoe'.")
 
-    try:
-        # ---------------- SAFE CONFIG ---------------- #
-        start = pd.Timestamp(config.get("data", {}).get("start", "2025-01-01"))
-        end = pd.Timestamp(config.get("data", {}).get("end", "2025-03-01"))
+    if use_entsoe:
+        from entsoe import EntsoePandasClient
 
-        # enforce timezone
-        start = start.tz_localize("Europe/Berlin", nonexistent="shift_forward", ambiguous="NaT")
-        end = end.tz_localize("Europe/Berlin", nonexistent="shift_forward", ambiguous="NaT")
-
-        # ================= REAL DATA ================= #
-        if api_key:
-            try:
-                client = EntsoePandasClient(api_key=api_key)
-
-                prices = client.query_day_ahead_prices(
-                    config["data"]["market"], start=start, end=end
-                )
-
-                prices = prices.sort_index()
-                logger.info("Real ENTSO-E data loaded")
-
-            except Exception as e:
-                logger.warning(f" ENTSO-E failed, switching to synthetic: {e}")
-                api_key = None  # fallback
-
-        # ================= SYNTHETIC DATA ================= #
-        if not api_key:
-            logger.info(" Using realistic synthetic data")
-
-            dates = pd.date_range(start=start, end=end, freq="h")
-
-            np.random.seed(42)
-
-            load = (
-                500
-                + 120 * np.sin(2 * np.pi * dates.hour / 24)
-                + 80 * np.sin(2 * np.pi * dates.dayofyear / 365)
-                + np.random.normal(0, 30, len(dates))
+        market = data_config.get("market", "DE_LU")
+        try:
+            prices = EntsoePandasClient(api_key=api_key).query_day_ahead_prices(
+                market, start=start, end=end
             )
+        except Exception as error:
+            raise RuntimeError(
+                "ENTSO-E price retrieval failed. Check the market, date range, and API key; "
+                "set data.source to 'synthetic' to run the sample pipeline offline."
+            ) from error
+        source_name = "entsoe_day_ahead_prices"
+    else:
+        prices = _synthetic_prices(start, end)
+        source_name = "synthetic_sample"
 
-            wind_solar = (
-                300
-                + 150 * np.sin(2 * np.pi * dates.dayofyear / 365 + 1)
-                + np.random.normal(0, 50, len(dates))
-            )
+    if not isinstance(prices, pd.Series) or prices.empty:
+        raise ValueError("The selected data source returned no price observations.")
 
-            prices = (
-                30
-                + 0.06 * load
-                - 0.04 * wind_solar
-                + np.random.normal(0, 6, len(dates))
-            )
+    prices = pd.to_numeric(prices, errors="coerce")
+    if not isinstance(prices.index, pd.DatetimeIndex):
+        raise ValueError("Price observations must have a datetime index.")
+    if prices.index.tz is None:
+        prices.index = prices.index.tz_localize(MARKET_TIMEZONE)
+    else:
+        prices.index = prices.index.tz_convert(MARKET_TIMEZONE)
+    prices = prices.sort_index().rename("price")
+    frame = prices.to_frame()
+    frame.attrs["data_source"] = source_name
 
-            prices = pd.Series(prices, index=dates)
+    output_path = _output_path(config.get("paths", {}).get("raw_data", "outputs/data/raw.csv"))
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    frame.to_csv(output_path, index_label="timestamp")
 
-        # ================= FUNDAMENTALS ================= #
-        if api_key:
-            np.random.seed(42)
-
-            load = (
-                500
-                + 100 * np.sin(2 * np.pi * prices.index.hour / 24)
-                + np.random.normal(0, 40, len(prices))
-            )
-
-            wind_solar = (
-                300
-                + 120 * np.sin(2 * np.pi * prices.index.dayofyear / 365)
-                + np.random.normal(0, 60, len(prices))
-            )
-
-        # ================= FINAL DATAFRAME ================= #
-        df = pd.DataFrame(
-            {
-                "price": prices,
-                "load_forecast": load,
-                "wind_solar": wind_solar,
-            }
-        )
-
-        # ---------------- CLEANING ---------------- #
-        df = df.sort_index()
-
-        # remove duplicates
-        df = df[~df.index.duplicated(keep="first")]
-
-        # enforce hourly frequency safely
-        full_index = pd.date_range(df.index.min(), df.index.max(), freq="h")
-        df = df.reindex(full_index)
-
-        # fill gaps
-        df = df.ffill().bfill()
-
-        # ---------------- SAVE ---------------- #
-        os.makedirs("outputs/data", exist_ok=True)
-        df.to_csv(config["paths"]["raw_data"])
-
-        logger.info(f" Final data shape: {df.shape}")
-        logger.info(f" Range: {df.index.min()} to {df.index.max()}")
-
-        return df
-
-    except Exception as e:
-        logger.error(f"Data error: {e}")
-        raise
-
-
-# ---------------- TEST ---------------- #
-if __name__ == "__main__":
-    config = {
-        "data": {
-            "market": "DE_LU",
-            "start": "2024-01-01",
-            "end": "2026-03-25",
-        },
-        "paths": {"raw_data": "outputs/data/raw.csv"},
-    }
-
-    df = fetch_de_power_data(config)
-    print(df.head())
+    logger.info("Loaded %s price observations from %s", len(frame), source_name)
+    return frame

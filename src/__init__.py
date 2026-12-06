@@ -1,14 +1,4 @@
-"""
-Cobblestone Power Forecasting Pipeline
-
-End-to-end pipeline for:
-- Power price forecasting (XGBoost)
-- Data QA and validation
-- Trading signal generation
-- LLM-based trader insights
-
-Designed for reproducibility, modularity, and trading relevance.
-"""
+"""Hourly day-ahead price forecasting demo with illustrative evaluation outputs."""
 
 # Version (useful for debugging / logs)
 __version__ = "1.0.0"

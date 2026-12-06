@@ -1,10 +1,5 @@
 #!/usr/bin/env python3
-"""
-Cobblestone Energy - DE Power Fair Value Pipeline
-Run: python main.py
-"""
-import sys
-sys.stdout.reconfigure(encoding='utf-8')
+"""Run the local German day-ahead price forecasting demo."""
 
 import yaml
 import logging
@@ -17,11 +12,13 @@ from src.forecasting import train_forecast_model
 from src.trading_view import create_trading_view
 from src.llm_analyst import generate_trader_brief
 
+PROJECT_ROOT = Path(__file__).resolve().parent
+
 
 def load_config():
     """Load pipeline config safely"""
     try:
-        with open("config.yaml", "r") as f:
+        with (PROJECT_ROOT / "config.yaml").open(encoding="utf-8") as f:
             return yaml.safe_load(f)
     except FileNotFoundError:
         print(" config.yaml missing - please create it")
@@ -30,20 +27,21 @@ def load_config():
 
 def setup_logging():
     """Setup logging once for entire pipeline"""
-    Path("outputs/logs").mkdir(parents=True, exist_ok=True)
+    log_dir = PROJECT_ROOT / "outputs" / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
 
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s | %(levelname)s | %(message)s",
         handlers=[
-            logging.FileHandler("outputs/logs/pipeline.log"),
+            logging.FileHandler(log_dir / "pipeline.log", encoding="utf-8"),
             logging.StreamHandler()
         ]
     )
 
 
 def main():
-    print(" Cobblestone DE-LU Power Pipeline Starting...\n")
+    print("German day-ahead price forecasting demo starting...\n")
 
     setup_logging()
     config = load_config()
@@ -55,6 +53,8 @@ def main():
     # ---------------- STEP 2 ---------------- #
     print("2/5  Running QA checks...")
     qa_report = run_qa(df, config)
+    if not qa_report["model_ready"]:
+        raise ValueError("Price data failed timestamp or value checks; see outputs/logs/qa_report.json.")
 
     # ---------------- STEP 3 ---------------- #
     print("3/5  Training forecasting model...")
@@ -76,9 +76,9 @@ def main():
     print("=" * 50)
 
     print("\n PIPELINE COMPLETE!")
-    print(" outputs/charts/ to trading visualization")
-    print(" outputs/submission.csv to predictions")
-    print(" outputs/logs/qa_report.json to QA report")
+    print(f" {PROJECT_ROOT / 'outputs' / 'charts'} to trading visualization")
+    print(f" {PROJECT_ROOT / 'outputs' / 'submission.csv'} to predictions")
+    print(f" {PROJECT_ROOT / 'outputs' / 'logs' / 'qa_report.json'} to QA report")
 
 
 if __name__ == "__main__":
